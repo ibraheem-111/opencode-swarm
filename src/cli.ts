@@ -9,6 +9,7 @@
  *     --dir <path>                  project directory (default: cwd)
  *   swarm status                    list swarms and their agents
  *   swarm logs <swarmId>            show messages + shared memory for a swarm
+ *   swarm send <swarmId> <to> <msg> inject a message into a swarm from outside
  */
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
@@ -131,6 +132,22 @@ switch (command) {
     console.log("\n## Shared memory")
     for (const e of new SwarmMemory(db, swarmId).list())
       console.log(`  ${e.key} (by ${e.updatedBy ?? "?"}): ${e.value.slice(0, 120)}`)
+    break
+  }
+
+  case "send": {
+    const [swarmId, to, ...rest] = args
+    if (!swarmId || !to || rest.length === 0) fail("usage: swarm send <swarmId> <toAgent|*> <message>")
+    const db = requireDb()
+    const state = new SwarmState(db)
+    if (!state.getSwarm(swarmId)) fail(`swarm ${swarmId} not found`)
+    const bus = new MessageBus(db, swarmId)
+    const roster = state.getAgents(swarmId).map((a) => a.name)
+    const body = rest.join(" ")
+    if (to === "*") bus.broadcast("user", roster, body)
+    else if (roster.includes(to)) bus.send("user", to, body)
+    else fail(`no agent "${to}" in swarm — agents: ${roster.join(", ")}`)
+    console.log("queued — delivered after the recipient's current turn (while the swarm is running)")
     break
   }
 

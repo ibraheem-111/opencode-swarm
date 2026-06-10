@@ -7,7 +7,7 @@ import { SwarmMemory } from "./memory.ts"
 import { SwarmState } from "./state.ts"
 import { Orchestrator, type SwarmEvent, type SwarmResult } from "./orchestrator.ts"
 import type { SwarmConfig } from "./config.ts"
-import { sendNotification } from "../plugin/notify.ts"
+import { sendNotification } from "./notify.ts"
 
 const SWARM_PLUGIN_PATH = resolve(import.meta.dir, "../plugin/swarm.ts")
 
