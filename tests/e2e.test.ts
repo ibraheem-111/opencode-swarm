@@ -17,16 +17,6 @@ const hasOpencode = Bun.which("opencode") !== null
 const hasAuth = existsSync(join(homedir(), ".local/share/opencode/auth.json"))
 const enabled = hasOpencode && hasAuth && process.env.SWARM_E2E !== "0"
 
-const SWARM_TOOLS = {
-  swarm_memory_set: true,
-  swarm_memory_get: true,
-  swarm_memory_search: true,
-  swarm_memory_list: true,
-  swarm_send: true,
-  swarm_inbox: true,
-  swarm_agents: true,
-}
-
 test.skipIf(!enabled)(
   "two agents share memory and pass messages through a real swarm",
   async () => {
@@ -43,7 +33,7 @@ test.skipIf(!enabled)(
               "Use swarm_memory_set to store the value BLUE-42 under the key secret-code. " +
               "Then use swarm_send to tell the agent named analyst: 'the code is in shared memory under secret-code'. " +
               "Then state you are done.",
-            tools: { "*": false, ...SWARM_TOOLS },
+            tools: { "*": false },
           },
           {
             name: "analyst",
@@ -51,7 +41,7 @@ test.skipIf(!enabled)(
               "You are waiting for instructions from your teammate scout. Check swarm_inbox. " +
               "If you have no messages yet, just say WAITING. When a message tells you about a shared memory key, " +
               "read it with swarm_memory_get and state the exact value you found.",
-            tools: { "*": false, ...SWARM_TOOLS },
+            tools: { "*": false },
           },
         ],
       }

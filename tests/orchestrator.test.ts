@@ -177,6 +177,29 @@ test("final sweep delivers messages sent to agents that already finished", async
   expect(new MessageBus(db, result.swarmId).undelivered().length).toBe(0)
 })
 
+test("restrictive tools maps never strip the swarm coordination tools", async () => {
+  const bodies: Array<Record<string, boolean> | undefined> = []
+  const client: SessionClient = {
+    session: {
+      async create({ body }) {
+        const id = `ses_${body.title}`
+        sessions.set(id, body.title.split("/").pop()!)
+        return { data: { id } }
+      },
+      async prompt({ body }) {
+        bodies.push(body.tools)
+        return { data: { parts: [{ type: "text", text: "ok" }] } }
+      },
+    },
+  }
+  const orch = new Orchestrator(client, db)
+  await orch.run(config([{ name: "a", task: "t", tools: { "*": false, read: true } }]))
+  expect(bodies[0]?.["*"]).toBe(false)
+  expect(bodies[0]?.read).toBe(true)
+  expect(bodies[0]?.swarm_send).toBe(true)
+  expect(bodies[0]?.swarm_memory_set).toBe(true)
+})
+
 test("swarm system prompt names teammates and tools", () => {
   const cfg = config([
     { name: "a", task: "build the API" },

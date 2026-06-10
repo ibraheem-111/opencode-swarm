@@ -44,6 +44,17 @@ export type SwarmResult = {
 
 const DEFAULT_MAX_ROUNDS = 5
 
+/** The coordination tools every swarm agent must keep, even under a restrictive tools map. */
+export const SWARM_TOOLS = [
+  "swarm_memory_set",
+  "swarm_memory_get",
+  "swarm_memory_search",
+  "swarm_memory_list",
+  "swarm_send",
+  "swarm_inbox",
+  "swarm_agents",
+] as const
+
 export function swarmSystemPrompt(agent: AgentSpec, config: SwarmConfig): string {
   const teammates = config.agents
     .filter((a) => a.name !== agent.name)
@@ -177,7 +188,11 @@ export class Orchestrator {
 
   private async promptAgent(sessionId: string, agent: AgentSpec, config: SwarmConfig, text: string): Promise<string> {
     const model = parseModel(agent.model ?? config.model)
-    const tools = agent.tools ?? config.tools
+    const userTools = agent.tools ?? config.tools
+    // A restrictive map like {"*": false} must never strip the coordination tools.
+    const tools = userTools
+      ? { ...userTools, ...Object.fromEntries(SWARM_TOOLS.map((t) => [t, true])) }
+      : undefined
     let lastError = ""
     for (let attempt = 0; attempt < 3; attempt++) {
       const result = await this.client.session.prompt({
