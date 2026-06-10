@@ -1,0 +1,98 @@
+import { createOpencodeServer, createOpencodeClient } from "@opencode-ai/sdk"
+import { mkdirSync } from "node:fs"
+import { resolve } from "node:path"
+import { openDb, resolveDbPath } from "./db.ts"
+import { MessageBus } from "./bus.ts"
+import { SwarmMemory } from "./memory.ts"
+import { SwarmState } from "./state.ts"
+import { Orchestrator, type SwarmEvent, type SwarmResult } from "./orchestrator.ts"
+import type { SwarmConfig } from "./config.ts"
+import { sendNotification } from "../plugin/notify.ts"
+
+const SWARM_PLUGIN_PATH = resolve(import.meta.dir, "../plugin/swarm.ts")
+
+export type RunOptions = {
+  /** Project directory the agents work in. Default: cwd. */
+  dir?: string
+  /** Attach to an existing opencode server instead of spawning one. */
+  serverUrl?: string
+  /** Resume an existing swarm by id. */
+  resumeSwarmId?: string
+  port?: number
+  onEvent?: (e: SwarmEvent) => void
+  /** Skip the completion notification (used by tests). */
+  quiet?: boolean
+}
+
+/** Run a swarm end-to-end: spawn server (with the swarm plugin), orchestrate, report, notify. */
+export async function runSwarm(config: SwarmConfig, opts: RunOptions = {}): Promise<SwarmResult> {
+  const dir = resolve(opts.dir ?? process.cwd())
+  const prevCwd = process.cwd()
+  process.chdir(dir) // createOpencodeServer spawns `opencode serve` in cwd
+  const db = openDb(resolveDbPath(dir))
+
+  let serverUrl = opts.serverUrl
+  let server: { close(): void } | null = null
+  try {
+    if (!serverUrl) {
+      const spawned = await createOpencodeServer({
+        hostname: "127.0.0.1",
+        port: opts.port ?? 21000 + Math.floor(Math.random() * 8000),
+        timeout: 30_000,
+        config: { plugin: [SWARM_PLUGIN_PATH] },
+      })
+      serverUrl = spawned.url
+      server = spawned
+    }
+    const client = createOpencodeClient({ baseUrl: serverUrl })
+    const orchestrator = new Orchestrator(client, db, { onEvent: opts.onEvent })
+    const result = await orchestrator.run(config, { resumeSwarmId: opts.resumeSwarmId })
+
+    const reportPath = writeReport(dir, db, result.swarmId)
+    if (!opts.quiet) {
+      await sendNotification(
+        `swarm · ${config.name}`,
+        `${result.status} — ${result.agents.map((a) => `${a.name}: ${a.status}`).join(", ")}`,
+      )
+    }
+    return { ...result, reportPath } as SwarmResult & { reportPath: string }
+  } finally {
+    server?.close()
+    process.chdir(prevCwd)
+  }
+}
+
+export function writeReport(dir: string, db: ReturnType<typeof openDb>, swarmId: string): string {
+  const state = new SwarmState(db)
+  const swarm = state.getSwarm(swarmId)
+  const agents = state.getAgents(swarmId)
+  const memory = new SwarmMemory(db, swarmId).list()
+  const messages = new MessageBus(db, swarmId)
+
+  const lines = [
+    `# Swarm report: ${swarm?.name ?? swarmId}`,
+    ``,
+    `- id: ${swarmId}`,
+    `- status: ${swarm?.status}`,
+    `- finished: ${new Date().toISOString()}`,
+    ``,
+    `## Agents`,
+    ...agents.flatMap((a) => [``, `### ${a.name} [${a.status}]`, ``, a.result ?? "(no result)"]),
+    ``,
+    `## Shared memory`,
+    ...(memory.length === 0
+      ? [``, `(empty)`]
+      : memory.flatMap((e) => [``, `### ${e.key} (by ${e.updatedBy ?? "?"})`, ``, e.value])),
+    ``,
+    `## Messages`,
+    ...agents.flatMap((a) =>
+      messages.inbox(a.name, { all: true }).map((m) => `- ${m.from} → ${m.to}: ${m.body.slice(0, 200)}`),
+    ),
+    ``,
+  ]
+  const reportsDir = `${dir}/.swarm/reports`
+  mkdirSync(reportsDir, { recursive: true })
+  const path = `${reportsDir}/${swarmId}.md`
+  Bun.write(path, lines.join("\n"))
+  return path
+}

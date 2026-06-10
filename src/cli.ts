@@ -1,0 +1,146 @@
+#!/usr/bin/env bun
+/**
+ * swarm — multi-agent orchestration for opencode.
+ *
+ *   swarm init                      scaffold a swarm.json in the current directory
+ *   swarm run <config.json>         run a swarm (spawns its own opencode server)
+ *     --resume <swarmId>            resume an interrupted swarm
+ *     --server <url>                attach to a running `opencode serve` instead
+ *     --dir <path>                  project directory (default: cwd)
+ *   swarm status                    list swarms and their agents
+ *   swarm logs <swarmId>            show messages + shared memory for a swarm
+ */
+import { existsSync } from "node:fs"
+import { resolve } from "node:path"
+import { openDb, resolveDbPath } from "./db.ts"
+import { validateConfig } from "./config.ts"
+import { runSwarm } from "./runner.ts"
+import { SwarmState } from "./state.ts"
+import { SwarmMemory } from "./memory.ts"
+import { MessageBus } from "./bus.ts"
+
+const EXAMPLE_CONFIG = {
+  name: "feature-swarm",
+  model: "openrouter/openai/gpt-4o-mini",
+  agents: [
+    {
+      name: "researcher",
+      task: "Survey the codebase, summarize architecture and key files into shared memory under 'architecture'. Tell coder when done.",
+      tools: { "*": false, read: true, glob: true, grep: true },
+    },
+    {
+      name: "coder",
+      task: "Wait for the researcher's findings (check swarm_inbox / shared memory), then propose an implementation plan in shared memory under 'plan'.",
+      tools: { "*": false, read: true, glob: true, grep: true },
+    },
+  ],
+}
+
+function getFlag(args: string[], name: string): string | undefined {
+  const i = args.indexOf(name)
+  if (i === -1) return undefined
+  const value = args[i + 1]
+  args.splice(i, 2)
+  return value
+}
+
+function fail(msg: string): never {
+  console.error(`error: ${msg}`)
+  process.exit(1)
+}
+
+const [command, ...args] = process.argv.slice(2)
+
+switch (command) {
+  case "init": {
+    const path = resolve("swarm.json")
+    if (existsSync(path)) fail("swarm.json already exists")
+    await Bun.write(path, JSON.stringify(EXAMPLE_CONFIG, null, 2) + "\n")
+    console.log(`Wrote ${path} — edit it, then: swarm run swarm.json`)
+    break
+  }
+
+  case "run": {
+    const dir = resolve(getFlag(args, "--dir") ?? process.cwd())
+    const serverUrl = getFlag(args, "--server")
+    const resumeSwarmId = getFlag(args, "--resume")
+    const configPath = args[0]
+    if (!configPath) fail("usage: swarm run <config.json> [--resume <swarmId>] [--server <url>] [--dir <path>]")
+    if (!existsSync(configPath)) fail(`config not found: ${configPath}`)
+    const config = validateConfig(await Bun.file(configPath).json())
+
+    console.log(`swarm "${config.name}" — ${config.agents.length} agents — ${dir}`)
+    const result = await runSwarm(config, {
+      dir,
+      serverUrl,
+      resumeSwarmId,
+      onEvent: (e) => {
+        switch (e.type) {
+          case "agent-spawned":
+            console.log(`  [${e.agent}] session ${e.sessionId}`)
+            break
+          case "agent-turn":
+            console.log(`  [${e.agent}] turn ${e.round}`)
+            break
+          case "messages-delivered":
+            console.log(`  [${e.agent}] ← ${e.count} message(s)`)
+            break
+          case "agent-done":
+            console.log(`  [${e.agent}] done`)
+            break
+          case "agent-failed":
+            console.log(`  [${e.agent}] FAILED: ${e.error}`)
+            break
+        }
+      },
+    })
+    console.log(`\nswarm ${result.swarmId}: ${result.status}`)
+    const report = (result as { reportPath?: string }).reportPath
+    if (report) console.log(`report: ${report}`)
+    process.exit(result.status === "completed" ? 0 : 1)
+  }
+
+  case "status": {
+    const db = requireDb()
+    const state = new SwarmState(db)
+    const swarms = state.listSwarms()
+    if (swarms.length === 0) {
+      console.log("no swarms yet — try: swarm init && swarm run swarm.json")
+      break
+    }
+    for (const s of swarms) {
+      console.log(`${s.id}  ${s.name}  [${s.status}]  ${new Date(s.createdAt).toLocaleString()}`)
+      for (const a of state.getAgents(s.id)) console.log(`    ${a.name} [${a.status}] ${a.sessionId ?? ""}`)
+    }
+    break
+  }
+
+  case "logs": {
+    const swarmId = args[0]
+    if (!swarmId) fail("usage: swarm logs <swarmId>")
+    const db = requireDb()
+    const state = new SwarmState(db)
+    const swarm = state.getSwarm(swarmId)
+    if (!swarm) fail(`swarm ${swarmId} not found`)
+    console.log(`# ${swarm.name} [${swarm.status}]\n`)
+    console.log("## Messages")
+    const bus = new MessageBus(db, swarmId)
+    for (const a of state.getAgents(swarmId))
+      for (const m of bus.inbox(a.name, { all: true }))
+        console.log(`  ${m.from} → ${m.to}: ${m.body}`)
+    console.log("\n## Shared memory")
+    for (const e of new SwarmMemory(db, swarmId).list())
+      console.log(`  ${e.key} (by ${e.updatedBy ?? "?"}): ${e.value.slice(0, 120)}`)
+    break
+  }
+
+  default:
+    console.log("usage: swarm <init|run|status|logs> — see README")
+    process.exit(command ? 1 : 0)
+}
+
+function requireDb() {
+  const path = resolveDbPath(process.cwd())
+  if (!existsSync(path) && !process.env.OPENCODE_SWARM_DB) fail(`no swarm database at ${path}`)
+  return openDb(path)
+}
