@@ -124,7 +124,12 @@ switch (command) {
         }
       },
     })
-    if (eventsFile) await eventsFile.end()
+    const exitCode = result.status === "completed" ? 0 : 1
+    if (eventsFile) {
+      // lets events-file consumers distinguish "swarm done, process exiting" from a linger
+      eventsFile.write(JSON.stringify({ ts: Date.now(), type: "cli-exit", code: exitCode }) + "\n")
+      await eventsFile.end()
+    }
     const report = (result as { reportPath?: string }).reportPath
     if (json) {
       console.log(JSON.stringify({ ...result, reportPath: report }, null, 2))
@@ -132,7 +137,8 @@ switch (command) {
       progress(`\nswarm ${result.swarmId}: ${result.status} (total $${result.totalCostUsd.toFixed(4)})`)
       if (report) progress(`report: ${report}`)
     }
-    process.exit(result.status === "completed" ? 0 : 1)
+    // backstop: nothing held open by libraries (sockets, child stdio) may keep us alive
+    process.exit(exitCode)
   }
 
   case "status": {

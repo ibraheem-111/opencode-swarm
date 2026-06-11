@@ -1,4 +1,5 @@
-import { createOpencodeServer, createOpencodeClient } from "@opencode-ai/sdk"
+import { createOpencodeClient } from "@opencode-ai/sdk"
+import { spawn } from "node:child_process"
 import { existsSync, mkdirSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { openDb, resolveDbPath } from "./db.ts"
@@ -26,6 +27,77 @@ function resolveSwarmPluginPath(): string {
   )
 }
 
+/**
+ * Spawn `opencode serve` in its own process group so close() can kill the whole
+ * tree. The SDK's createOpencodeServer only SIGTERMs the direct child, which the
+ * opencode binary survives — that leaked CPU-burning servers in production
+ * (software-factory finding, 2026-06-11).
+ */
+async function spawnOpencodeServer(opts: {
+  port: number
+  config: Record<string, unknown>
+  timeoutMs?: number
+}): Promise<{ url: string; close(): Promise<void> }> {
+  const proc = spawn("opencode", ["serve", "--hostname=127.0.0.1", `--port=${opts.port}`], {
+    env: { ...process.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(opts.config) },
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  proc.unref()
+
+  const url = await new Promise<string>((resolvePromise, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error(`timeout waiting for opencode serve to start after ${opts.timeoutMs ?? 30_000}ms`))
+      void close()
+    }, opts.timeoutMs ?? 30_000)
+    let output = ""
+    const onData = (chunk: Buffer) => {
+      output += chunk.toString()
+      const match = output.match(/opencode server listening.*?on\s+(https?:\/\/\S+)/)
+      if (match?.[1]) {
+        clearTimeout(timeout)
+        resolvePromise(match[1])
+      }
+    }
+    proc.stdout?.on("data", onData)
+    proc.stderr?.on("data", onData)
+    proc.on("error", (err) => {
+      clearTimeout(timeout)
+      reject(err)
+    })
+    proc.on("exit", (code) => {
+      clearTimeout(timeout)
+      reject(new Error(`opencode serve exited with code ${code}${output.trim() ? `\n${output}` : ""}`))
+    })
+  })
+
+  const groupAlive = () => {
+    try {
+      process.kill(-proc.pid!, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  async function close(): Promise<void> {
+    if (!proc.pid) return
+    try {
+      process.kill(-proc.pid, "SIGTERM")
+    } catch {
+      return // group already gone
+    }
+    for (let waited = 0; waited < 3_000 && groupAlive(); waited += 100) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    if (groupAlive()) {
+      try {
+        process.kill(-proc.pid, "SIGKILL")
+      } catch {}
+    }
+  }
+  return { url, close }
+}
+
 export type RunOptions = {
   /** Project directory the agents work in. Default: cwd. */
   dir?: string
@@ -47,13 +119,14 @@ export async function runSwarm(config: SwarmConfig, opts: RunOptions = {}): Prom
   const db = openDb(resolveDbPath(dir))
 
   let serverUrl = opts.serverUrl
-  let server: { close(): void } | null = null
+  let server: { close(): Promise<void> } | null = null
+  let result: SwarmResult
+  // The spawned server must come down the moment orchestration ends — before the
+  // report/notify tail — so nothing in that tail can leave `opencode serve` running.
   try {
     if (!serverUrl) {
-      const spawned = await createOpencodeServer({
-        hostname: "127.0.0.1",
+      const spawned = await spawnOpencodeServer({
         port: opts.port ?? 21000 + Math.floor(Math.random() * 8000),
-        timeout: 30_000,
         config: { plugin: [resolveSwarmPluginPath()] },
       })
       serverUrl = spawned.url
@@ -61,20 +134,20 @@ export async function runSwarm(config: SwarmConfig, opts: RunOptions = {}): Prom
     }
     const client = createOpencodeClient({ baseUrl: serverUrl })
     const orchestrator = new Orchestrator(client, db, { onEvent: opts.onEvent })
-    const result = await orchestrator.run(config, { resumeSwarmId: opts.resumeSwarmId })
-
-    const reportPath = writeReport(dir, db, result.swarmId)
-    if (!opts.quiet) {
-      await sendNotification(
-        `swarm · ${config.name}`,
-        `${result.status} — ${result.agents.map((a) => `${a.name}: ${a.status}`).join(", ")}`,
-      )
-    }
-    return { ...result, reportPath } as SwarmResult & { reportPath: string }
+    result = await orchestrator.run(config, { resumeSwarmId: opts.resumeSwarmId })
   } finally {
-    server?.close()
+    await server?.close()
     process.chdir(prevCwd)
   }
+
+  const reportPath = writeReport(dir, db, result.swarmId)
+  if (!opts.quiet) {
+    await sendNotification(
+      `swarm · ${config.name}`,
+      `${result.status} — ${result.agents.map((a) => `${a.name}: ${a.status}`).join(", ")}`,
+    )
+  }
+  return { ...result, reportPath } as SwarmResult & { reportPath: string }
 }
 
 export function writeReport(dir: string, db: ReturnType<typeof openDb>, swarmId: string): string {
