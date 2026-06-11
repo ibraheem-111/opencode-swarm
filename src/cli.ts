@@ -13,6 +13,7 @@
  *   swarm status                    list swarms and their agents
  *   swarm logs <swarmId>            show messages + shared memory for a swarm
  *   swarm send <swarmId> <to> <msg> inject a message into a swarm from outside
+ *   swarm mcp                       run the MCP server (stdio) for agent clients
  */
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
@@ -186,6 +187,12 @@ switch (command) {
     else if (roster.includes(to)) bus.send("user", to, body)
     else fail(`no agent "${to}" in swarm — agents: ${roster.join(", ")}`)
     console.log("queued — delivered after the recipient's current turn (while the swarm is running)")
+    break
+  }
+
+  case "mcp": {
+    const { startSwarmMcpServer } = await import("./mcp.ts")
+    await startSwarmMcpServer()
     break
   }
 

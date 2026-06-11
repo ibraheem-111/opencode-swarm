@@ -23,8 +23,10 @@
   },
   "keywords": ["opencode", "agents", "swarm", "multi-agent", "openrouter", "llm"],
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@opencode-ai/plugin": "^1.16.2",
-    "@opencode-ai/sdk": "^1.16.2"
+    "@opencode-ai/sdk": "^1.16.2",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",

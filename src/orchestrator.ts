@@ -53,6 +53,14 @@ export type SwarmEvent =
       totalCostUsd: number
     }
   | { type: "agent-done"; agent: string; result: string; costUsd: number }
+  | {
+      /** Final per-agent settlement, emitted after the sweep — costUsd and result include sweep activity. */
+      type: "agent-settled"
+      agent: string
+      status: string
+      costUsd: number
+      result: string | null
+    }
   | { type: "agent-skipped"; agent: string; reason: string }
   | { type: "agent-failed"; agent: string; error: string }
   | { type: "messages-delivered"; agent: string; count: number }
@@ -133,6 +141,8 @@ type RunCtx = {
   maxRounds: number
   budgetUsd?: number
   budgetFired: boolean
+  /** Monotonic per-agent prompt ordinal (this process) — what turn events report. */
+  turns: Map<string, number>
 }
 
 export class Orchestrator {
@@ -169,6 +179,7 @@ export class Orchestrator {
       maxRounds: config.maxRounds ?? DEFAULT_MAX_ROUNDS,
       budgetUsd: config.budgetUsd,
       budgetFired: false,
+      turns: new Map(),
     }
     this.bus = new MessageBus(this.db, swarmId)
     this.state.setSwarmStatus(swarmId, "running")
@@ -188,7 +199,7 @@ export class Orchestrator {
         this.bus.markDelivered(msgs.map((m) => m.id))
         if (!record?.sessionId || this.overBudget(ctx)) continue
         this.onEvent({ type: "messages-delivered", agent: agent.name, count: msgs.length })
-        const text = await this.promptAgent(ctx, record.sessionId, agent, formatDelivery(msgs), -1)
+        const text = await this.promptAgent(ctx, record.sessionId, agent, formatDelivery(msgs))
         // Append the late reaction — never let a courtesy reply clobber the settled result.
         const result = record.result ? `${record.result}\n\n[update after message] ${text}` : text
         this.state.upsertAgent(ctx.swarmId, agent.name, { result })
@@ -198,6 +209,9 @@ export class Orchestrator {
     this.bus.markDelivered(this.bus.undelivered().map((m) => m.id))
 
     const agents = this.state.getAgents(swarmId)
+    for (const a of agents) {
+      this.onEvent({ type: "agent-settled", agent: a.name, status: a.status, costUsd: a.costUsd, result: a.result })
+    }
     const totalCostUsd = this.state.totalCost(swarmId)
     const status = agents.some((a) => a.status === "failed") ? "failed" : ctx.budgetFired ? "stopped" : "completed"
     this.state.setSwarmStatus(swarmId, status)
@@ -242,7 +256,7 @@ export class Orchestrator {
       }
 
       this.onEvent({ type: "agent-turn", agent: agent.name, round: 0 })
-      let lastText = await this.promptAgent(ctx, sessionId, agent, agent.task, 0)
+      let lastText = await this.promptAgent(ctx, sessionId, agent, agent.task)
 
       for (let round = 1; round <= ctx.maxRounds; round++) {
         const msgs = this.bus.inbox(agent.name)
@@ -251,7 +265,7 @@ export class Orchestrator {
         if (this.overBudget(ctx)) break
         this.onEvent({ type: "messages-delivered", agent: agent.name, count: msgs.length })
         this.onEvent({ type: "agent-turn", agent: agent.name, round })
-        lastText = await this.promptAgent(ctx, sessionId, agent, formatDelivery(msgs), round)
+        lastText = await this.promptAgent(ctx, sessionId, agent, formatDelivery(msgs))
       }
 
       this.state.upsertAgent(ctx.swarmId, agent.name, { status: "done", result: lastText })
@@ -264,13 +278,9 @@ export class Orchestrator {
     }
   }
 
-  private async promptAgent(
-    ctx: RunCtx,
-    sessionId: string,
-    agent: AgentSpec,
-    text: string,
-    round: number,
-  ): Promise<string> {
+  private async promptAgent(ctx: RunCtx, sessionId: string, agent: AgentSpec, text: string): Promise<string> {
+    const turn = ctx.turns.get(agent.name) ?? 0
+    ctx.turns.set(agent.name, turn + 1)
     const modelStr = agent.model ?? ctx.config.model
     const model = parseModel(modelStr)
     const userTools = agent.tools ?? ctx.config.tools
@@ -296,7 +306,7 @@ export class Orchestrator {
         this.onEvent({
           type: "agent-turn-done",
           agent: agent.name,
-          round,
+          round: turn,
           model: modelStr,
           costUsd,
           tokens: result.data.info?.tokens ?? ZERO_TOKENS,

@@ -63,6 +63,15 @@ test("per-turn cost is surfaced in events and totals", async () => {
   expect(swarmDone?.type === "swarm-done" && swarmDone.totalCostUsd).toBe(0.5)
   expect(result.totalCostUsd).toBe(0.5)
   expect(result.agents.find((a) => a.name === "a")?.costUsd).toBe(0.25)
+
+  // turn ordinals are never sentinel values
+  for (const e of events) {
+    if (e.type === "agent-turn-done" || e.type === "agent-turn") expect(e.round).toBeGreaterThanOrEqual(0)
+  }
+  // every agent gets a final settlement carrying its full cost
+  const settled = events.filter((e) => e.type === "agent-settled")
+  expect(settled.length).toBe(2)
+  expect(settled[0]?.type === "agent-settled" && settled[0].costUsd).toBe(0.25)
 })
 
 test("agent cost is persisted in the database", async () => {
