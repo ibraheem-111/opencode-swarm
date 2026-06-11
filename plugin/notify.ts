@@ -2,7 +2,7 @@
  * Notification plugin: desktop (notify-send) and optional ntfy.sh push when a
  * session finishes, errors, or asks for permission.
  *
- * Install: add to opencode.json `"plugin": ["opencode-swarm/plugin/notify"]`
+ * Install: add to opencode.json `"plugin": ["@ibraheem-111/opencode-swarm/plugin/notify"]`
  * or copy into `.opencode/plugins/` / `~/.config/opencode/plugins/`.
  *
  * Env:

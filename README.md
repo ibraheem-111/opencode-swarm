@@ -26,7 +26,10 @@ Multi-agent swarms for [opencode](https://opencode.ai) — parallel agents with 
 ## Install
 
 ```sh
-# from source (needs bun)
+# from npm (published as @ibraheem-111/opencode-swarm — the bare name is an unrelated package)
+bun add @ibraheem-111/opencode-swarm
+
+# or from source (needs bun)
 git clone https://github.com/ibraheem-111/opencode-swarm
 cd opencode-swarm && bun install
 bun link        # makes the `swarm` command available globally
@@ -128,8 +131,8 @@ so a different process (or a later session) can pick them up.
 The standalone notify plugin fires on `session.idle` (agent finished), `session.error`, and permission prompts:
 
 ```jsonc
-// opencode.json
-{ "plugin": ["/path/to/opencode-swarm/plugin/notify.ts"] }
+// opencode.json — npm package form, or a local path to plugin/notify.ts
+{ "plugin": ["@ibraheem-111/opencode-swarm/plugin/notify"] }
 ```
 
 ```sh
