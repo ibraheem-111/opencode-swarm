@@ -26,10 +26,16 @@ Multi-agent swarms for [opencode](https://opencode.ai) — parallel agents with 
 ## Install
 
 ```sh
+# from source (needs bun)
 git clone https://github.com/ibraheem-111/opencode-swarm
 cd opencode-swarm && bun install
 bun link        # makes the `swarm` command available globally
 ```
+
+or grab the self-contained binary release (no bun required) from
+[Releases](https://github.com/ibraheem-111/opencode-swarm/releases) — the tarball ships
+`swarm`, `swarm-plugin.js`, and `notify-plugin.js`; keep the plugin next to the binary
+or point `OPENCODE_SWARM_PLUGIN` at it (containers).
 
 ## Quickstart
 
@@ -77,13 +83,45 @@ Messages are **push-delivered**: when an agent finishes a turn, anything sent to
 Everything (memory, messages, agent state) persists in `.swarm/swarm.db`, so:
 
 ```sh
-swarm status                 # list swarms + agents
+swarm status                 # list swarms + agents (+ per-agent cost)
 swarm logs sw_abc123         # full message + memory history
 swarm run swarm.json --resume sw_abc123   # resume an interrupted swarm; finished agents are skipped
 swarm send sw_abc123 coder "stop using lodash"   # inject a message from outside while it runs
 ```
 
+For machines instead of humans:
+
+```sh
+swarm run swarm.json --json --events run.jsonl --db /data/run42/swarm.db
+#                     │      │                  └ swarm DB location (or OPENCODE_SWARM_DB)
+#                     │      └ timestamped JSONL event stream (see tests/fixtures/events.sample.jsonl)
+#                     └ result JSON on stdout, progress on stderr
+swarm status --json
+```
+
+Events carry per-turn **cost, model id, and token counts** (`agent-turn-done`), a final
+per-agent settlement after late message deliveries (`agent-settled`), and a one-shot
+`budget-exceeded` when the `budgetUsd` soft brake trips. `maxConcurrent` caps how many
+agents run turns simultaneously. The budget brake stops new turns once reported spend
+crosses the ceiling (status `stopped`); in-flight turns finish, and providers that
+report zero cost never trip it — keep an outer guard if you need a hard ceiling.
+
 A markdown report (agent results, shared memory, message log) lands in `.swarm/reports/<swarmId>.md` after every run, and you get a desktop/ntfy notification when the swarm finishes.
+
+## MCP server
+
+`swarm mcp` runs a stdio MCP server, so any MCP client (Claude Code, opencode, Cursor)
+can drive swarms:
+
+```jsonc
+// .mcp.json (Claude Code) — or the equivalent mcp block in opencode.json
+{ "mcpServers": { "swarm": { "command": "swarm", "args": ["mcp"] } } }
+```
+
+Tools: `swarm_run` (fire-and-forget — returns the swarmId immediately, the swarm runs in
+the background), `swarm_status`, `swarm_wait` (bounded), `swarm_send`,
+`swarm_memory_search`, `swarm_logs`. Results persist in the project's `.swarm/swarm.db`,
+so a different process (or a later session) can pick them up.
 
 ## Notifications for normal (non-swarm) opencode use
 

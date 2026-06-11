@@ -1,6 +1,6 @@
 import { createOpencodeServer, createOpencodeClient } from "@opencode-ai/sdk"
-import { mkdirSync } from "node:fs"
-import { resolve } from "node:path"
+import { existsSync, mkdirSync } from "node:fs"
+import { dirname, resolve } from "node:path"
 import { openDb, resolveDbPath } from "./db.ts"
 import { MessageBus } from "./bus.ts"
 import { SwarmMemory } from "./memory.ts"
@@ -9,7 +9,22 @@ import { Orchestrator, type SwarmEvent, type SwarmResult } from "./orchestrator.
 import type { SwarmConfig } from "./config.ts"
 import { sendNotification } from "./notify.ts"
 
-const SWARM_PLUGIN_PATH = resolve(import.meta.dir, "../plugin/swarm.ts")
+/**
+ * Locate the swarm plugin to inject into the spawned opencode server:
+ * 1. OPENCODE_SWARM_PLUGIN env (containers / custom layouts)
+ * 2. the source plugin, when running from the repo / npm package
+ * 3. swarm-plugin.js next to the executable (compiled-binary releases)
+ */
+function resolveSwarmPluginPath(): string {
+  if (process.env.OPENCODE_SWARM_PLUGIN) return process.env.OPENCODE_SWARM_PLUGIN
+  const dev = resolve(import.meta.dir, "../plugin/swarm.ts")
+  if (existsSync(dev)) return dev
+  const adjacent = resolve(dirname(process.execPath), "swarm-plugin.js")
+  if (existsSync(adjacent)) return adjacent
+  throw new Error(
+    "cannot locate the swarm plugin — set OPENCODE_SWARM_PLUGIN to the path of swarm-plugin.js (shipped alongside the swarm binary)",
+  )
+}
 
 export type RunOptions = {
   /** Project directory the agents work in. Default: cwd. */
@@ -39,7 +54,7 @@ export async function runSwarm(config: SwarmConfig, opts: RunOptions = {}): Prom
         hostname: "127.0.0.1",
         port: opts.port ?? 21000 + Math.floor(Math.random() * 8000),
         timeout: 30_000,
-        config: { plugin: [SWARM_PLUGIN_PATH] },
+        config: { plugin: [resolveSwarmPluginPath()] },
       })
       serverUrl = spawned.url
       server = spawned
