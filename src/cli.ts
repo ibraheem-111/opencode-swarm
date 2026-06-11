@@ -17,6 +17,7 @@
  */
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
+import pkg from "../package.json"
 import { openDb, resolveDbPath } from "./db.ts"
 import { validateConfig } from "./config.ts"
 import { runSwarm } from "./runner.ts"
@@ -196,9 +197,23 @@ switch (command) {
     break
   }
 
+  case "--version":
+  case "-v":
+  case "version":
+    console.log(pkg.version)
+    break
+
+  case "--help":
+  case "-h":
+  case "help":
+  case undefined:
+    console.log("usage: swarm <init|run|status|logs|send|mcp> [--db <path>] — see README")
+    break
+
   default:
-    console.log("usage: swarm <init|run|status|logs> — see README")
-    process.exit(command ? 1 : 0)
+    console.error(`unknown command: ${command}`)
+    console.error("usage: swarm <init|run|status|logs|send|mcp> — see README")
+    process.exit(1)
 }
 
 function requireDb() {

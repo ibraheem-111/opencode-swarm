@@ -1,6 +1,6 @@
 {
   "name": "opencode-swarm",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Multi-agent swarms for opencode: parallel agents with shared memory, persistent state, inter-agent messaging, and completion notifications. No fork required.",
   "license": "MIT",
   "type": "module",
