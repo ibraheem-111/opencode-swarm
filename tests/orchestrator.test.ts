@@ -175,6 +175,8 @@ test("final sweep delivers messages sent to agents that already finished", async
   const fastPrompts = prompts.get("fast") ?? []
   expect(fastPrompts.some((p) => p.includes("psst, late update"))).toBe(true)
   expect(new MessageBus(db, result.swarmId).undelivered().length).toBe(0)
+  // delivered either in-loop (result = reaction) or via sweep (appended) — both keep the reaction
+  expect(result.agents.find((a) => a.name === "fast")?.result).toContain("got late news")
 })
 
 test("restrictive tools maps never strip the swarm coordination tools", async () => {
@@ -198,6 +200,29 @@ test("restrictive tools maps never strip the swarm coordination tools", async ()
   expect(bodies[0]?.read).toBe(true)
   expect(bodies[0]?.swarm_send).toBe(true)
   expect(bodies[0]?.swarm_memory_set).toBe(true)
+})
+
+test("sweep delivery to an already-done agent appends, never clobbers", async () => {
+  const client = fakeClient({
+    done_agent: [() => "thanks, noted"],
+    worker: [() => "worker done"],
+  })
+  const orch = new Orchestrator(client, db)
+  const state = new SwarmState(db)
+  const cfg = config([
+    { name: "done_agent", task: "t1" },
+    { name: "worker", task: "t2" },
+  ])
+  const swarmId = state.createSwarm(cfg.name, cfg)
+  state.upsertAgent(swarmId, "done_agent", { sessionId: "ses_pre", status: "done", result: "settled answer" })
+  sessions.set("ses_pre", "done_agent")
+  new MessageBus(db, swarmId).send("worker", "done_agent", "late info")
+
+  const result = await orch.run(cfg, { resumeSwarmId: swarmId })
+  const final = result.agents.find((a) => a.name === "done_agent")
+  expect(final?.status).toBe("done")
+  expect(final?.result).toContain("settled answer")
+  expect(final?.result).toContain("thanks, noted")
 })
 
 test("swarm system prompt names teammates and tools", () => {

@@ -74,10 +74,11 @@ export function writeReport(dir: string, db: ReturnType<typeof openDb>, swarmId:
     ``,
     `- id: ${swarmId}`,
     `- status: ${swarm?.status}`,
+    `- total cost: $${state.totalCost(swarmId).toFixed(4)}`,
     `- finished: ${new Date().toISOString()}`,
     ``,
     `## Agents`,
-    ...agents.flatMap((a) => [``, `### ${a.name} [${a.status}]`, ``, a.result ?? "(no result)"]),
+    ...agents.flatMap((a) => [``, `### ${a.name} [${a.status}] ($${a.costUsd.toFixed(4)})`, ``, a.result ?? "(no result)"]),
     ``,
     `## Shared memory`,
     ...(memory.length === 0

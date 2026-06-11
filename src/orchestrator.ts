@@ -23,23 +23,47 @@ export type SessionClient = {
   }
 }
 
+export type TurnTokens = { input: number; output: number; reasoning: number; cache: { read: number; write: number } }
+
 type PromptResult = {
-  info?: { error?: { name?: string; data?: { message?: string } } }
+  info?: {
+    error?: { name?: string; data?: { message?: string } }
+    cost?: number
+    tokens?: TurnTokens
+  }
   parts: Array<{ type: string; text?: string }>
 }
+
+const ZERO_TOKENS: TurnTokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
 
 export type SwarmEvent =
   | { type: "agent-spawned"; agent: string; sessionId: string }
   | { type: "agent-turn"; agent: string; round: number }
-  | { type: "agent-done"; agent: string; result: string }
+  | {
+      type: "agent-turn-done"
+      agent: string
+      round: number
+      /** "provider/model" that served this turn. */
+      model: string
+      /** Cost reported by the provider for this turn; 0 when the provider omits it. */
+      costUsd: number
+      /** Token counts for this turn — usable for price fallback when costUsd is 0. */
+      tokens: TurnTokens
+      /** Swarm-wide spend so far. */
+      totalCostUsd: number
+    }
+  | { type: "agent-done"; agent: string; result: string; costUsd: number }
+  | { type: "agent-skipped"; agent: string; reason: string }
   | { type: "agent-failed"; agent: string; error: string }
   | { type: "messages-delivered"; agent: string; count: number }
-  | { type: "swarm-done"; swarmId: string; status: string }
+  | { type: "budget-exceeded"; spentUsd: number; budgetUsd: number }
+  | { type: "swarm-done"; swarmId: string; status: string; totalCostUsd: number }
 
 export type SwarmResult = {
   swarmId: string
-  status: "completed" | "failed"
-  agents: Array<{ name: string; status: string; result: string | null }>
+  status: "completed" | "failed" | "stopped"
+  totalCostUsd: number
+  agents: Array<{ name: string; status: string; result: string | null; costUsd: number }>
 }
 
 const DEFAULT_MAX_ROUNDS = 5
@@ -71,6 +95,7 @@ export function swarmSystemPrompt(agent: AgentSpec, config: SwarmConfig): string
     `- swarm_inbox: check for messages sent to you (delivered messages also arrive as new prompts).`,
     `- swarm_agents: list the agents in this swarm and their status.`,
     `Coordinate through these tools instead of assuming what others did.`,
+    `Never send acknowledgement-only or thank-you messages — only message teammates when it carries actionable information they don't have.`,
   ].join("\n")
 }
 
@@ -84,6 +109,30 @@ function textOf(result: PromptResult | undefined): string {
 function formatDelivery(msgs: Array<{ from: string; body: string }>): string {
   const lines = msgs.map((m) => `From ${m.from}:\n${m.body}`).join("\n\n---\n\n")
   return `You received ${msgs.length === 1 ? "a message" : `${msgs.length} messages`} from your swarm teammates:\n\n${lines}\n\nAct on this if it affects your work, reply with swarm_send if needed, then continue or confirm you are done.`
+}
+
+/** Minimal semaphore: run() admits at most `limit` concurrent thunks. */
+function createLimiter(limit: number) {
+  let active = 0
+  const waiters: Array<() => void> = []
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= limit) await new Promise<void>((resolve) => waiters.push(resolve))
+    active++
+    try {
+      return await fn()
+    } finally {
+      active--
+      waiters.shift()?.()
+    }
+  }
+}
+
+type RunCtx = {
+  swarmId: string
+  config: SwarmConfig
+  maxRounds: number
+  budgetUsd?: number
+  budgetFired: boolean
 }
 
 export class Orchestrator {
@@ -106,7 +155,6 @@ export class Orchestrator {
   }
 
   async run(config: SwarmConfig, opts: { resumeSwarmId?: string } = {}): Promise<SwarmResult> {
-    const maxRounds = config.maxRounds ?? DEFAULT_MAX_ROUNDS
     let swarmId: string
     if (opts.resumeSwarmId) {
       const existing = this.state.getSwarm(opts.resumeSwarmId)
@@ -115,80 +163,117 @@ export class Orchestrator {
     } else {
       swarmId = this.state.createSwarm(config.name, config)
     }
+    const ctx: RunCtx = {
+      swarmId,
+      config,
+      maxRounds: config.maxRounds ?? DEFAULT_MAX_ROUNDS,
+      budgetUsd: config.budgetUsd,
+      budgetFired: false,
+    }
     this.bus = new MessageBus(this.db, swarmId)
     this.state.setSwarmStatus(swarmId, "running")
 
     const previous = new Map(this.state.getAgents(swarmId).map((a) => [a.name, a]))
     const pending = config.agents.filter((a) => previous.get(a.name)?.status !== "done")
 
-    await Promise.all(pending.map((agent) => this.runAgent(swarmId, agent, config, maxRounds)))
+    const limit = createLimiter(config.maxConcurrent ?? Number.POSITIVE_INFINITY)
+    await Promise.all(pending.map((agent) => limit(() => this.runAgent(ctx, agent))))
 
     // Final sweep: late messages sent to agents that already finished.
-    for (let round = 0; round < maxRounds && this.bus.undelivered().length > 0; round++) {
+    for (let round = 0; round < ctx.maxRounds && this.bus.undelivered().length > 0; round++) {
       for (const agent of config.agents) {
         const msgs = this.bus.inbox(agent.name)
         if (msgs.length === 0) continue
         const record = this.state.getAgents(swarmId).find((a) => a.name === agent.name)
-        if (!record?.sessionId) {
-          this.bus.markDelivered(msgs.map((m) => m.id))
-          continue
-        }
         this.bus.markDelivered(msgs.map((m) => m.id))
+        if (!record?.sessionId || this.overBudget(ctx)) continue
         this.onEvent({ type: "messages-delivered", agent: agent.name, count: msgs.length })
-        await this.promptAgent(record.sessionId, agent, config, formatDelivery(msgs))
+        const text = await this.promptAgent(ctx, record.sessionId, agent, formatDelivery(msgs), -1)
+        // Append the late reaction — never let a courtesy reply clobber the settled result.
+        const result = record.result ? `${record.result}\n\n[update after message] ${text}` : text
+        this.state.upsertAgent(ctx.swarmId, agent.name, { result })
       }
     }
     // Anything still undelivered after maxRounds is dropped deliberately (ping-pong guard).
     this.bus.markDelivered(this.bus.undelivered().map((m) => m.id))
 
     const agents = this.state.getAgents(swarmId)
-    const status = agents.some((a) => a.status === "failed") ? "failed" : "completed"
+    const totalCostUsd = this.state.totalCost(swarmId)
+    const status = agents.some((a) => a.status === "failed") ? "failed" : ctx.budgetFired ? "stopped" : "completed"
     this.state.setSwarmStatus(swarmId, status)
-    this.onEvent({ type: "swarm-done", swarmId, status })
+    this.onEvent({ type: "swarm-done", swarmId, status, totalCostUsd })
     return {
       swarmId,
       status,
-      agents: agents.map((a) => ({ name: a.name, status: a.status, result: a.result })),
+      totalCostUsd,
+      agents: agents.map((a) => ({ name: a.name, status: a.status, result: a.result, costUsd: a.costUsd })),
     }
   }
 
-  private async runAgent(swarmId: string, agent: AgentSpec, config: SwarmConfig, maxRounds: number): Promise<void> {
+  /** True (and fires the one-time event) once reported spend reaches the budget. */
+  private overBudget(ctx: RunCtx): boolean {
+    if (ctx.budgetUsd === undefined) return false
+    if (ctx.budgetFired) return true
+    const spent = this.state.totalCost(ctx.swarmId)
+    if (spent >= ctx.budgetUsd) {
+      ctx.budgetFired = true
+      this.onEvent({ type: "budget-exceeded", spentUsd: spent, budgetUsd: ctx.budgetUsd })
+      return true
+    }
+    return false
+  }
+
+  private async runAgent(ctx: RunCtx, agent: AgentSpec): Promise<void> {
     try {
-      let sessionId = this.state.getAgents(swarmId).find((a) => a.name === agent.name)?.sessionId ?? null
+      if (this.overBudget(ctx)) {
+        this.state.upsertAgent(ctx.swarmId, agent.name, { status: "skipped", result: "budget exceeded before start" })
+        this.onEvent({ type: "agent-skipped", agent: agent.name, reason: "budget exceeded" })
+        return
+      }
+      let sessionId = this.state.getAgents(ctx.swarmId).find((a) => a.name === agent.name)?.sessionId ?? null
       if (!sessionId) {
-        const session = await this.client.session.create({ body: { title: `${config.name}/${agent.name}` } })
+        const session = await this.client.session.create({ body: { title: `${ctx.config.name}/${agent.name}` } })
         if (!session.data) throw new Error(`session create failed: ${JSON.stringify(session.error)}`)
         sessionId = session.data.id
-        this.state.upsertAgent(swarmId, agent.name, { sessionId, status: "running" })
+        this.state.upsertAgent(ctx.swarmId, agent.name, { sessionId, status: "running" })
         this.onEvent({ type: "agent-spawned", agent: agent.name, sessionId })
       } else {
-        this.state.upsertAgent(swarmId, agent.name, { status: "running" })
+        this.state.upsertAgent(ctx.swarmId, agent.name, { status: "running" })
       }
 
       this.onEvent({ type: "agent-turn", agent: agent.name, round: 0 })
-      let lastText = await this.promptAgent(sessionId, agent, config, agent.task)
+      let lastText = await this.promptAgent(ctx, sessionId, agent, agent.task, 0)
 
-      for (let round = 1; round <= maxRounds; round++) {
+      for (let round = 1; round <= ctx.maxRounds; round++) {
         const msgs = this.bus.inbox(agent.name)
         if (msgs.length === 0) break
         this.bus.markDelivered(msgs.map((m) => m.id))
+        if (this.overBudget(ctx)) break
         this.onEvent({ type: "messages-delivered", agent: agent.name, count: msgs.length })
         this.onEvent({ type: "agent-turn", agent: agent.name, round })
-        lastText = await this.promptAgent(sessionId, agent, config, formatDelivery(msgs))
+        lastText = await this.promptAgent(ctx, sessionId, agent, formatDelivery(msgs), round)
       }
 
-      this.state.upsertAgent(swarmId, agent.name, { status: "done", result: lastText })
-      this.onEvent({ type: "agent-done", agent: agent.name, result: lastText })
+      this.state.upsertAgent(ctx.swarmId, agent.name, { status: "done", result: lastText })
+      const record = this.state.getAgents(ctx.swarmId).find((a) => a.name === agent.name)
+      this.onEvent({ type: "agent-done", agent: agent.name, result: lastText, costUsd: record?.costUsd ?? 0 })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      this.state.upsertAgent(swarmId, agent.name, { status: "failed", result: message })
+      this.state.upsertAgent(ctx.swarmId, agent.name, { status: "failed", result: message })
       this.onEvent({ type: "agent-failed", agent: agent.name, error: message })
     }
   }
 
-  private async promptAgent(sessionId: string, agent: AgentSpec, config: SwarmConfig, text: string): Promise<string> {
-    const model = parseModel(agent.model ?? config.model)
-    const userTools = agent.tools ?? config.tools
+  private async promptAgent(
+    ctx: RunCtx,
+    sessionId: string,
+    agent: AgentSpec,
+    text: string,
+    round: number,
+  ): Promise<string> {
+    const modelStr = agent.model ?? ctx.config.model
+    const model = parseModel(modelStr)
+    const userTools = agent.tools ?? ctx.config.tools
     // A restrictive map like {"*": false} must never strip the coordination tools.
     const tools = userTools
       ? { ...userTools, ...Object.fromEntries(SWARM_TOOLS.map((t) => [t, true])) }
@@ -199,13 +284,26 @@ export class Orchestrator {
         path: { id: sessionId },
         body: {
           model,
-          system: swarmSystemPrompt(agent, config),
+          system: swarmSystemPrompt(agent, ctx.config),
           ...(tools ? { tools } : {}),
           parts: [{ type: "text", text }],
         },
       })
       const modelError = result.data?.info?.error
-      if (result.data && !modelError) return textOf(result.data)
+      if (result.data && !modelError) {
+        const costUsd = result.data.info?.cost ?? 0
+        if (costUsd > 0) this.state.addAgentCost(ctx.swarmId, agent.name, costUsd)
+        this.onEvent({
+          type: "agent-turn-done",
+          agent: agent.name,
+          round,
+          model: modelStr,
+          costUsd,
+          tokens: result.data.info?.tokens ?? ZERO_TOKENS,
+          totalCostUsd: this.state.totalCost(ctx.swarmId),
+        })
+        return textOf(result.data)
+      }
       lastError = modelError
         ? `${modelError.name}: ${modelError.data?.message ?? JSON.stringify(modelError)}`
         : `prompt failed: ${JSON.stringify(result.error)}`

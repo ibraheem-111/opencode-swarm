@@ -7,6 +7,9 @@
  *     --resume <swarmId>            resume an interrupted swarm
  *     --server <url>                attach to a running `opencode serve` instead
  *     --dir <path>                  project directory (default: cwd)
+ *     --db <path>                   swarm database path (default: <dir>/.swarm/swarm.db)
+ *     --events <file>               append machine-readable JSONL events to a file
+ *     --json                        machine-readable result on stdout, progress on stderr
  *   swarm status                    list swarms and their agents
  *   swarm logs <swarmId>            show messages + shared memory for a swarm
  *   swarm send <swarmId> <to> <msg> inject a message into a swarm from outside
@@ -52,6 +55,11 @@ function fail(msg: string): never {
 
 const [command, ...args] = process.argv.slice(2)
 
+// --db applies to every command; env (not a parameter) so the spawned opencode
+// server's plugin inherits the same DB.
+const dbFlag = getFlag(args, "--db")
+if (dbFlag) process.env.OPENCODE_SWARM_DB = resolve(dbFlag)
+
 switch (command) {
   case "init": {
     const path = resolve("swarm.json")
@@ -65,53 +73,83 @@ switch (command) {
     const dir = resolve(getFlag(args, "--dir") ?? process.cwd())
     const serverUrl = getFlag(args, "--server")
     const resumeSwarmId = getFlag(args, "--resume")
+    const eventsPath = getFlag(args, "--events")
+    const json = args.includes("--json")
+    if (json) args.splice(args.indexOf("--json"), 1)
     const configPath = args[0]
-    if (!configPath) fail("usage: swarm run <config.json> [--resume <swarmId>] [--server <url>] [--dir <path>]")
+    if (!configPath)
+      fail("usage: swarm run <config.json> [--resume <id>] [--server <url>] [--dir <path>] [--db <path>] [--events <file>] [--json]")
     if (!existsSync(configPath)) fail(`config not found: ${configPath}`)
     const config = validateConfig(await Bun.file(configPath).json())
 
-    console.log(`swarm "${config.name}" — ${config.agents.length} agents — ${dir}`)
+    const progress = json ? console.error : console.log
+    const eventsFile = eventsPath ? Bun.file(resolve(eventsPath)).writer() : null
+    progress(`swarm "${config.name}" — ${config.agents.length} agents — ${dir}`)
     const result = await runSwarm(config, {
       dir,
       serverUrl,
       resumeSwarmId,
       onEvent: (e) => {
+        if (eventsFile) {
+          eventsFile.write(JSON.stringify({ ts: Date.now(), ...e }) + "\n")
+          eventsFile.flush()
+        }
         switch (e.type) {
           case "agent-spawned":
-            console.log(`  [${e.agent}] session ${e.sessionId}`)
+            progress(`  [${e.agent}] session ${e.sessionId}`)
             break
           case "agent-turn":
-            console.log(`  [${e.agent}] turn ${e.round}`)
+            progress(`  [${e.agent}] turn ${e.round}`)
+            break
+          case "agent-turn-done":
+            progress(`  [${e.agent}] turn ${e.round} done ($${e.costUsd.toFixed(4)}, total $${e.totalCostUsd.toFixed(4)})`)
             break
           case "messages-delivered":
-            console.log(`  [${e.agent}] ← ${e.count} message(s)`)
+            progress(`  [${e.agent}] ← ${e.count} message(s)`)
             break
           case "agent-done":
-            console.log(`  [${e.agent}] done`)
+            progress(`  [${e.agent}] done ($${e.costUsd.toFixed(4)})`)
+            break
+          case "agent-skipped":
+            progress(`  [${e.agent}] skipped: ${e.reason}`)
             break
           case "agent-failed":
-            console.log(`  [${e.agent}] FAILED: ${e.error}`)
+            progress(`  [${e.agent}] FAILED: ${e.error}`)
+            break
+          case "budget-exceeded":
+            progress(`  budget exceeded: $${e.spentUsd.toFixed(4)} >= $${e.budgetUsd}`)
             break
         }
       },
     })
-    console.log(`\nswarm ${result.swarmId}: ${result.status}`)
+    if (eventsFile) await eventsFile.end()
     const report = (result as { reportPath?: string }).reportPath
-    if (report) console.log(`report: ${report}`)
+    if (json) {
+      console.log(JSON.stringify({ ...result, reportPath: report }, null, 2))
+    } else {
+      progress(`\nswarm ${result.swarmId}: ${result.status} (total $${result.totalCostUsd.toFixed(4)})`)
+      if (report) progress(`report: ${report}`)
+    }
     process.exit(result.status === "completed" ? 0 : 1)
   }
 
   case "status": {
+    const json = args.includes("--json")
     const db = requireDb()
     const state = new SwarmState(db)
     const swarms = state.listSwarms()
+    if (json) {
+      console.log(JSON.stringify(swarms.map((s) => ({ ...s, agents: state.getAgents(s.id) })), null, 2))
+      break
+    }
     if (swarms.length === 0) {
       console.log("no swarms yet — try: swarm init && swarm run swarm.json")
       break
     }
     for (const s of swarms) {
       console.log(`${s.id}  ${s.name}  [${s.status}]  ${new Date(s.createdAt).toLocaleString()}`)
-      for (const a of state.getAgents(s.id)) console.log(`    ${a.name} [${a.status}] ${a.sessionId ?? ""}`)
+      for (const a of state.getAgents(s.id))
+        console.log(`    ${a.name} [${a.status}] $${a.costUsd.toFixed(4)} ${a.sessionId ?? ""}`)
     }
     break
   }

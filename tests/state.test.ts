@@ -40,6 +40,15 @@ test("upsert and list agents", () => {
   expect(coder?.status).toBe("running")
 })
 
+test("upsert without status never resets an existing status", () => {
+  const id = state.createSwarm("s", {})
+  state.upsertAgent(id, "coder", { status: "done", result: "v1" })
+  state.upsertAgent(id, "coder", { result: "v2" })
+  const coder = state.getAgents(id)[0]
+  expect(coder?.status).toBe("done")
+  expect(coder?.result).toBe("v2")
+})
+
 test("agent result is persisted", () => {
   const id = state.createSwarm("s", {})
   state.upsertAgent(id, "coder", { status: "done", result: "wrote 3 files" })

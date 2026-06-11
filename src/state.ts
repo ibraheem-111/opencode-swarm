@@ -15,11 +15,12 @@ export type AgentRecord = {
   sessionId: string | null
   status: string
   result: string | null
+  costUsd: number
   updatedAt: number
 }
 
 type SwarmRow = { id: string; name: string; config_json: string; status: string; created_at: number; updated_at: number }
-type AgentRow = { swarm_id: string; name: string; session_id: string | null; status: string; result: string | null; updated_at: number }
+type AgentRow = { swarm_id: string; name: string; session_id: string | null; status: string; result: string | null; cost_usd: number; updated_at: number }
 
 const toSwarm = (r: SwarmRow): SwarmRecord => ({
   id: r.id,
@@ -36,6 +37,7 @@ const toAgent = (r: AgentRow): AgentRecord => ({
   sessionId: r.session_id,
   status: r.status,
   result: r.result,
+  costUsd: r.cost_usd,
   updatedAt: r.updated_at,
 })
 
@@ -70,17 +72,43 @@ export class SwarmState {
     name: string,
     fields: { sessionId?: string; status?: string; result?: string } = {},
   ): void {
+    // The insert defaults status to 'created', but the conflict branch must see the
+    // RAW param (not excluded.status, which carries that default) or updates without
+    // an explicit status would reset existing agents to 'created'.
     this.db
       .query(
         `INSERT INTO agents (swarm_id, name, session_id, status, result, updated_at)
          VALUES (?, ?, ?, COALESCE(?, 'created'), ?, ?)
          ON CONFLICT (swarm_id, name) DO UPDATE SET
            session_id = COALESCE(excluded.session_id, agents.session_id),
-           status     = COALESCE(excluded.status, agents.status),
+           status     = COALESCE(?, agents.status),
            result     = COALESCE(excluded.result, agents.result),
            updated_at = excluded.updated_at`,
       )
-      .run(swarmId, name, fields.sessionId ?? null, fields.status ?? null, fields.result ?? null, Date.now())
+      .run(
+        swarmId,
+        name,
+        fields.sessionId ?? null,
+        fields.status ?? null,
+        fields.result ?? null,
+        Date.now(),
+        fields.status ?? null,
+      )
+  }
+
+  /** Accumulate spend for an agent (cost arrives per turn). */
+  addAgentCost(swarmId: string, name: string, usd: number): void {
+    this.db
+      .query(`UPDATE agents SET cost_usd = cost_usd + ?, updated_at = ? WHERE swarm_id = ? AND name = ?`)
+      .run(usd, Date.now(), swarmId, name)
+  }
+
+  /** Total spend across all agents in a swarm. */
+  totalCost(swarmId: string): number {
+    const row = this.db
+      .query<{ total: number }, [string]>(`SELECT COALESCE(SUM(cost_usd), 0) total FROM agents WHERE swarm_id = ?`)
+      .get(swarmId)
+    return row?.total ?? 0
   }
 
   getAgents(swarmId: string): AgentRecord[] {

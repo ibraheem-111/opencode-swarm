@@ -30,6 +30,7 @@ export function openDb(path: string): Database {
       session_id TEXT,
       status     TEXT NOT NULL DEFAULT 'created',
       result     TEXT,
+      cost_usd   REAL NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (swarm_id, name)
     );
@@ -54,5 +55,12 @@ export function openDb(path: string): Database {
     CREATE INDEX IF NOT EXISTS idx_messages_to ON messages (swarm_id, to_agent, delivered_at);
     CREATE INDEX IF NOT EXISTS idx_agents_session ON agents (session_id);
   `)
+  migrate(db)
   return db
+}
+
+/** Bring pre-existing databases up to the current schema. */
+export function migrate(db: Database): void {
+  const cols = db.query<{ name: string }, []>(`PRAGMA table_info(agents)`).all().map((c) => c.name)
+  if (!cols.includes("cost_usd")) db.exec(`ALTER TABLE agents ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0`)
 }

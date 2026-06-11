@@ -18,6 +18,14 @@ export type SwarmConfig = {
   agents: AgentSpec[]
   /** Max message-delivery rounds per agent before the swarm is force-completed. Default 5. */
   maxRounds?: number
+  /**
+   * Soft budget brake: once total reported spend crosses this, no further prompts are
+   * issued and the swarm stops (status "stopped"). Granularity is one turn — in-flight
+   * turns finish. Providers that report cost 0 never trip it.
+   */
+  budgetUsd?: number
+  /** Cap on agents running turns simultaneously. Default: unlimited. */
+  maxConcurrent?: number
   /** Default tools map applied to agents without their own. */
   tools?: Record<string, boolean>
   notify?: {
